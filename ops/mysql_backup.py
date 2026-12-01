@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import gzip
 import hashlib
 import os
@@ -40,6 +41,25 @@ def require_schema_shape(output):
         raise RuntimeError("Expected a nonempty MySQL 8.4 schema containing only InnoDB base tables.")
 
 
+@contextmanager
+def deployment_lock():
+    if os.name != "posix":
+        raise RuntimeError("Compose backup requires Linux/Ubuntu flock; verify and the isolated restore drill support Windows.")
+    import fcntl
+
+    path = subprocess.check_output(
+        ["git", "rev-parse", "--git-path", "playball-deploy.lock"], text=True,
+    ).strip()
+    with open(path, "ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EACCES):
+                raise
+            raise RuntimeError("Deployment or backup already holds playball-deploy.lock; backup was not started.") from None
+        yield lock.fileno()
+
+
 def compose_backup(output):
     # The password is already in the database container's environment.
     # Pass it through the client environment, never through command arguments.
@@ -50,12 +70,14 @@ def compose_backup(output):
         '--user="$MYSQL_USER" "$@" "$MYSQL_DATABASE"'
     )
     prefix = ["docker", "compose", "exec", "-T", "db", "sh", "-c", shell, "--"]
-    check = subprocess.check_output(
-        prefix + ["mysql", "--batch", "--skip-column-names", "--execute", SHAPE_QUERY],
-        stdin=subprocess.DEVNULL, text=True,
-    )
-    require_schema_shape(check)
-    return create_backup(output, prefix + ["mysqldump", *DUMP_OPTIONS])
+    with deployment_lock() as lock_fd:
+        # Keep the lock if the Python process is killed while a Docker client is still running.
+        check = subprocess.check_output(
+            prefix + ["mysql", "--batch", "--skip-column-names", "--execute", SHAPE_QUERY],
+            stdin=subprocess.DEVNULL, text=True, pass_fds=(lock_fd,),
+        )
+        require_schema_shape(check)
+        return create_backup(output, prefix + ["mysqldump", *DUMP_OPTIONS], pass_fds=(lock_fd,))
 
 
 def sha256(stream):
@@ -65,28 +87,60 @@ def sha256(stream):
     return digest.hexdigest()
 
 
-def create_backup(output, command, env=None):
-    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+def sync_directory(path):
+    if os.name == "nt":
+        return  # Native Windows drill only. Compose backup requires POSIX.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def private_file(path):
+    def opener(name, flags):
+        return os.open(name, flags, 0o600)
+    return open(path, "xb", opener=opener)
+
+
+def create_backup(output, command, env=None, *, pass_fds=()):
+    output.mkdir(mode=0o700, exist_ok=True)
+    # Persist the output directory entry as well, including on the first backup.
+    sync_directory(output.parent)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     destination = output / f"kbo-mysql-{stamp}-{secrets.token_hex(4)}"
     with tempfile.TemporaryDirectory(prefix=".incomplete-", dir=output) as temporary:
         stage = Path(temporary)
         archive = stage / f"{destination.name}.sql.gz"
-        with archive.open("xb") as compressed, gzip.GzipFile(fileobj=compressed, mode="wb") as zipped:
-            with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as dump:
-                try:
-                    shutil.copyfileobj(dump.stdout, zipped)
-                except BaseException:
-                    dump.terminate()
-                    raise
-                if dump.wait() != 0:
-                    raise RuntimeError(f"mysqldump failed (exit {dump.returncode}); backup was not published.")
+        stage.chmod(0o700)
+        with private_file(archive) as compressed:
+            with gzip.GzipFile(fileobj=compressed, mode="wb") as zipped:
+                with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, pass_fds=pass_fds) as dump:
+                    try:
+                        shutil.copyfileobj(dump.stdout, zipped)
+                    except BaseException:
+                        dump.kill()
+                        raise
+                    if dump.wait() != 0:
+                        raise RuntimeError(f"mysqldump failed (exit {dump.returncode}); backup was not published.")
+            compressed.flush()
+            os.fsync(compressed.fileno())
         with archive.open("rb") as stream:
             digest = sha256(stream)
             stream.seek(0)
             check_dump_end(stream)
-        (stage / CHECKSUM).write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+        with private_file(stage / CHECKSUM) as manifest:
+            manifest.write(f"{digest}  {archive.name}\n".encode("ascii"))
+            manifest.flush()
+            os.fsync(manifest.fileno())
+        sync_directory(stage)
         stage.rename(destination)
+        try:
+            sync_directory(output)
+        except OSError:
+            destination.rename(stage)
+            raise
     return destination
 
 
@@ -101,6 +155,8 @@ def check_dump_end(stream):
 
 @contextmanager
 def verified_backup(directory):
+    if directory.resolve().name.startswith(".incomplete-"):
+        raise ValueError("Refusing an unpublished backup directory.")
     manifest = (directory / CHECKSUM).read_text(encoding="ascii")
     match = re.fullmatch(r"([0-9a-f]{64})  (kbo-mysql-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.sql\.gz)\n", manifest)
     if not match:

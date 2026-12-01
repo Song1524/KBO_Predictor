@@ -10,15 +10,27 @@ Compose의 `db` 서비스는 MySQL 8.4를 사용하며 `mysql-data` 볼륨을 `/
 
 ## 생성과 보관
 
-Python 3.10 이상이 필요하다. 배포와 마이그레이션이 끝난 뒤 Compose 프로젝트 루트에서 실행한다.
+운영 백업에는 Ubuntu/Linux, Python 3.10 이상, Git, Docker Compose 플러그인이 필요하다. 배포와 마이그레이션이 끝난 뒤 Compose 프로젝트 루트에서 실행한다. 백업 코드가 배포와 같은 `playball-deploy.lock`을 획득하므로 명령 바깥에 `flock`을 추가하지 않는다. 배포나 다른 백업이 진행 중이면 즉시 실패한다. 별도로 실행하는 DDL도 백업 시간과 분리한다.
 
 ```sh
+set -eu
 umask 077
-python3 ops/mysql_backup.py backup
-python3 ops/mysql_backup.py verify backend/db/backups/<출력된-백업-디렉터리>
+cd /home/ubuntu/KBO_Predictor
+git rev-parse HEAD
+python3 --version
+docker compose version
+docker compose ps db
+df -h "$PWD"
+backup_dir="$(python3 ops/mysql_backup.py backup)"
+printf '%s\n' "$backup_dir"
+python3 ops/mysql_backup.py verify "$backup_dir"
+(cd "$backup_dir" && sha256sum -c SHA256SUMS)
+stat -c '%a %s %n' "$backup_dir" "$backup_dir"/*
 ```
 
-UTC 타임스탬프가 포함된 디렉터리에 `kbo-mysql-<UTC>-<id>.sql.gz`와 `SHA256SUMS`가 생성된다. 덤프 종료 코드, gzip 스트림, 덤프 완료 줄 검사까지 통과하면 디렉터리를 공개한다. 종료 중 남은 `.incomplete-*`는 업로드 대상에서 제외한다. 운영 DB 비밀번호는 DB 컨테이너의 기존 환경에서 자식 프로세스에 전달한다. 명령 인자에 넣거나 셸 추적을 켜지 않는다. 호스트나 컨테이너의 특권 사용자는 프로세스 환경을 열람할 수 있다.
+UTC 타임스탬프가 포함된 디렉터리(권한 700)에 `kbo-mysql-<UTC>-<id>.sql.gz`와 `SHA256SUMS`(각각 600)가 생성된다. 덤프 종료 코드, gzip 스트림과 덤프 완료 줄을 확인하고 두 파일 및 임시 디렉터리를 디스크에 동기화한다. 같은 파일시스템에서 디렉터리를 rename한 뒤 상위 디렉터리 동기화가 성공하면 완료 경로를 출력한다. 중단 후 남은 `.incomplete-*`는 검증과 업로드 대상에서 제외한다. 운영 DB 비밀번호는 DB 컨테이너의 기존 환경에서 자식 프로세스에 전달한다. 명령 인자에 넣거나 셸 추적을 켜지 않는다. 호스트나 컨테이너의 특권 사용자는 프로세스 환경을 열람할 수 있다.
+
+백업 명령이 성공한 뒤 해당 디렉터리에서 `sha256sum -c SHA256SUMS`로 교차 검증한다. 잠금 파일은 실행이 끝나도 삭제하지 않는다. 운영 파일시스템에서 동기화 오류가 발생하면 출력 경로와 오류를 조사하고 그 실행에서 생성된 파일의 업로드를 중단한다.
 
 6시간마다 생성 및 검증을 목표로 하고, 스키마 변경 직전에 추가 백업한다. 로컬 2일과 외부 30일 보관을 시작점으로 삼는다. 외부 저장소는 별도 승인 후 비공개 S3에 암호화, 공개 차단, 버전 관리, 수명 주기를 적용한다. 업로드 권한에서 삭제를 제외하고 복구 읽기 권한을 분리한다. 각 백업에 고유한 키를 사용하고 gzip을 먼저, 체크섬을 마지막에 업로드한다. 마지막 성공 업로드 시각을 감시하고, 외부 저장소에서 내려받은 세트를 정기적으로 실제 복원한다. 체크섬은 손상 검사용이므로 저장소의 인증과 접근 제어도 필요하다. 로컬에서는 외부 업로드와 무결성을 확인한 사본만 보존 정책에 따라 정리한다.
 
@@ -50,5 +62,7 @@ python3 ops/mysql_backup.py restore /path/to/backup-set --mysql-bin /path/to/mys
 ```sh
 python3 -B ops/test-mysql-backup.py --mysql-bin /path/to/mysql-8.4/bin --jar /path/to/kbo-predictor.jar
 ```
+
+Ubuntu 러너에서는 `python3 -B ops/test-mysql-backup-safety.py`로 실제 `flock`의 경합과 해제를 검증한다. 로컬 Docker 데몬을 사용하는 일회성 러너에서 `KBO_TEST_BACKUP_COMPOSE=1 python3 -B ops/test-mysql-backup-safety.py`를 실행하면 임시 Compose 프로젝트와 합성 데이터로 실제 덤프 경로도 확인한다. 이 테스트는 생성한 임시 프로젝트와 볼륨을 종료 및 정리한다. Windows에서는 파일 동기화 실패와 네이티브 MySQL 복원을 검증할 수 있다. Linux 잠금과 디렉터리 동기화는 Ubuntu에서 검증한다.
 
 [MySQL 8.4 mysqldump](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html)
