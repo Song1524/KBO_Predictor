@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify an off-host Playball MySQL backup every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=playball-mysql-backup.service
+
+[Install]
+WantedBy=timers.target

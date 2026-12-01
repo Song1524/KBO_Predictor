@@ -7,7 +7,9 @@ on:
       - codex/mysql-backup-linux-validation
     paths:
       - 'ops/mysql_backup.py'
+      - 'ops/mysql_backup_automation.py'
       - 'ops/test-mysql-backup*.py'
+      - 'ops/systemd/playball-mysql-backup.*'
       - 'ops/deploy-ec2.sh'
       - 'compose.yaml'
       - 'backend/src/main/resources/db/migration/**'
@@ -58,6 +60,9 @@ jobs:
         run: |
           docker compose version
           python3 -B ops/test-mysql-backup-safety.py
+
+      - name: Verify backup automation with mock AWS CLI
+        run: python3 -B ops/test-mysql-backup-automation.py
 
       - name: Assemble backend
         working-directory: backend

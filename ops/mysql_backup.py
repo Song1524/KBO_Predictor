@@ -19,6 +19,12 @@ import time
 
 CHECKSUM = "SHA256SUMS"
 RESTORE_SCHEMA = "kbo_restore"
+
+
+class DeploymentLockBusy(RuntimeError):
+    """Another deployment or backup holds the shared lock."""
+
+
 DUMP_OPTIONS = [
     "--single-transaction", "--quick", "--skip-lock-tables", "--skip-add-locks",
     "--skip-add-drop-table", "--no-tablespaces", "--set-gtid-purged=OFF",
@@ -56,11 +62,11 @@ def deployment_lock():
         except OSError as error:
             if error.errno not in (errno.EAGAIN, errno.EACCES):
                 raise
-            raise RuntimeError("Deployment or backup already holds playball-deploy.lock; backup was not started.") from None
+            raise DeploymentLockBusy("Deployment or backup already holds playball-deploy.lock; backup was not started.") from None
         yield lock.fileno()
 
 
-def compose_backup(output):
+def compose_backup(output, *, quiet=False):
     # The password is already in the database container's environment.
     # Pass it through the client environment, never through command arguments.
     shell = (
@@ -71,13 +77,14 @@ def compose_backup(output):
     )
     prefix = ["docker", "compose", "exec", "-T", "db", "sh", "-c", shell, "--"]
     with deployment_lock() as lock_fd:
+        stderr = subprocess.DEVNULL if quiet else None
         # Keep the lock if the Python process is killed while a Docker client is still running.
         check = subprocess.check_output(
             prefix + ["mysql", "--batch", "--skip-column-names", "--execute", SHAPE_QUERY],
-            stdin=subprocess.DEVNULL, text=True, pass_fds=(lock_fd,),
+            stdin=subprocess.DEVNULL, stderr=stderr, text=True, pass_fds=(lock_fd,),
         )
         require_schema_shape(check)
-        return create_backup(output, prefix + ["mysqldump", *DUMP_OPTIONS], pass_fds=(lock_fd,))
+        return create_backup(output, prefix + ["mysqldump", *DUMP_OPTIONS], stderr=stderr, pass_fds=(lock_fd,))
 
 
 def sha256(stream):
@@ -103,7 +110,7 @@ def private_file(path):
     return open(path, "xb", opener=opener)
 
 
-def create_backup(output, command, env=None, *, pass_fds=()):
+def create_backup(output, command, env=None, *, stderr=None, pass_fds=()):
     output.mkdir(mode=0o700, exist_ok=True)
     # Persist the output directory entry as well, including on the first backup.
     sync_directory(output.parent)
@@ -116,7 +123,7 @@ def create_backup(output, command, env=None, *, pass_fds=()):
         with private_file(archive) as compressed:
             with gzip.GzipFile(fileobj=compressed, mode="wb") as zipped:
                 with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, pass_fds=pass_fds) as dump:
+                                      stdout=subprocess.PIPE, stderr=stderr, pass_fds=pass_fds) as dump:
                     try:
                         shutil.copyfileobj(dump.stdout, zipped)
                     except BaseException:

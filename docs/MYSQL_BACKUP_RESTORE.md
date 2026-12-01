@@ -36,6 +36,41 @@ UTC 타임스탬프가 포함된 디렉터리(권한 700)에 `kbo-mysql-<UTC>-<i
 
 압축본이 100 MB라면 하루 4회 기준 로컬 2일 약 0.8 GB, 외부 30일 약 12 GB다. 예산 계산 예시로 저장 단가를 GB당 월 USD 0.025로 가정하면 약 USD 0.30/월이며 요청·버전·다운로드 요금은 별도다. 운영 압축 크기와 저장 리전 단가는 적용 전에 확인한다. [S3 요금](https://aws.amazon.com/s3/pricing/) · [S3 수명 주기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 
+## 운영 자동 백업
+
+Ubuntu에서는 cron 대신 systemd timer를 사용한다. cron은 설정이 간단하지만 서버가 꺼진 동안 놓친 실행의 보충, 서비스 상태와 종료 코드, 로그 수집을 별도로 구성해야 한다. 이 timer는 UTC 00:00, 06:00, 12:00, 18:00에 실행한다. 서버가 꺼져 여러 차례를 놓치면 기동 후 한 번 보충 실행한다. service가 실행 중이면 timer는 같은 service를 중복 기동하지 않는다. 서비스 밖에서 중복 실행하는 경우에도 상태 디렉터리의 잠금이 차단한다.
+
+자동화는 DB 작업 동안 기존 배포 잠금을 사용한다. 잠금 경합은 30초, 60초, 120초 후에 최대 세 번 재시도한다. S3 왕복 검증 동안에는 자동화 자체의 잠금만 유지한다. S3에 SQL 압축본을 먼저, 체크섬을 마지막에 올린 뒤 두 파일을 새 임시 디렉터리로 내려받는다. 압축본의 SHA-256과 체크섬 파일이 원본과 일치하고 gzip 검증이 성공하면 마지막 성공 시각을 기록한다. S3 오류는 작업과 종료 코드만 남기며 DB·AWS 명령의 진단 원문은 기록하지 않는다.
+
+검증 결과는 `/var/lib/playball-mysql-backup/verified.json`에 기록한다. 외부 검증 기록이 48시간 지난 로컬 백업만 후속 성공 실행에서 정리한다. 수동 백업, 미완료 파일, 외부 검증에 실패한 로컬 백업은 보존하므로 디스크가 계속 늘면 별도 확인이 필요하다. 이 작업은 S3 객체를 삭제하지 않는다. 실패한 업로드가 남긴 부분 객체는 기존 S3 수명 주기의 적용을 받는다. 첫 운영 수동 백업은 228,078바이트, 백업과 검증은 약 3초였다. 이 값은 S3 왕복을 포함한 자동 실행 시간에 대한 측정값이 아니다.
+
+배포와 **스케줄 등록을 각각 승인한 뒤** Ubuntu에서 실행한다. 기존 `PlayballEC2SSMRole`의 `playball-mysql-backups/mysql/` 경로에 대한 PutObject·GetObject 권한을 사용한다. 파일을 설치하기 전 실제 Python과 AWS CLI가 서비스 PATH에서 확인되는지 점검한다.
+
+```sh
+cd /home/ubuntu/KBO_Predictor
+sudo -u ubuntu env PATH=/usr/local/bin:/usr/bin:/bin python3 --version
+sudo -u ubuntu env PATH=/usr/local/bin:/usr/bin:/bin aws --version
+sudo systemd-analyze verify "$PWD"/ops/systemd/playball-mysql-backup.{service,timer}
+sudo install -m 0644 ops/systemd/playball-mysql-backup.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start playball-mysql-backup.service
+sudo journalctl -u playball-mysql-backup.service -n 40 --no-pager
+sudo -u ubuntu python3 -B ops/mysql_backup_automation.py status
+sudo systemctl enable --now playball-mysql-backup.timer
+```
+
+첫 `systemctl start`부터 실제 백업과 S3 왕복 검증을 수행한다. 이 작업이 성공하고 `status`가 `OK`일 때 timer를 활성화한다. 서비스가 실패하면 journal과 종료 상태를 확인한다. 백업 성공 기록은 검증 성공 이후에만 갱신되며, 그 뒤 로컬 정리가 실패하면 서비스 오류는 남아도 방금 확인한 외부 사본의 기록은 유지한다.
+
+```sh
+systemctl list-timers playball-mysql-backup.timer --all
+systemctl show playball-mysql-backup.service -p Result -p ExecMainStatus
+sudo journalctl -u playball-mysql-backup.service --since today --no-pager
+cd /home/ubuntu/KBO_Predictor
+sudo -u ubuntu python3 -B ops/mysql_backup_automation.py status
+```
+
+`status`는 6시간 미만이면 0, 기록이 없거나 6시간 이상이면 1, 상태 파일을 읽을 수 없는 등 검사 오류면 2를 반환한다. 정규 실행과 검증이 끝나는 사이에도 짧게 1이 나올 수 있으므로 서비스 실행 상태를 함께 확인한다. 예약 실행만 중지하려면 `sudo systemctl disable --now playball-mysql-backup.timer`를 사용한다.
+
 ## 격리 복원 및 복구 결정
 
 1. 신뢰할 수 있는 저장소에서 같은 세트의 두 파일을 격리된 복구 호스트로 가져온다. 서비스가 기존 DB에 쓰는 중이라면 실제 장애 대응 시 운영 전환 전에 쓰기를 중단하고 기존 볼륨을 보존한다.
