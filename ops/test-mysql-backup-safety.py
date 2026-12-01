@@ -158,6 +158,10 @@ volumes:
                 completed = backup.compose_backup(self.output)
                 with backup.verified_backup(completed) as stream, gzip.GzipFile(fileobj=stream) as dump:
                     self.assertIn(b"synthetic-backup-probe", dump.read())
+                if mysql_bin := os.environ.get("KBO_TEST_MYSQL_BIN"):
+                    with backup.restore_isolated(completed, Path(mysql_bin)) as restored:
+                        self.assertEqual(restored.sql("SELECT id, label FROM probe", backup.RESTORE_SCHEMA),
+                                         "1\tsynthetic-backup-probe")
             finally:
                 subprocess.run(["docker", "compose", "down", "--volumes"], check=True, timeout=90)
 
