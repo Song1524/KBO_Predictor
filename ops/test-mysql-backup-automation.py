@@ -147,7 +147,7 @@ class AutomationTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires Linux flock")
     def test_duplicate_run_refused_before_backup(self):
         with automatic.automation_lock(self.state), patch.object(automatic, "compose_backup") as create:
-            with self.assertRaisesRegex(RuntimeError, "already running"):
+            with self.assertRaisesRegex(RuntimeError, "Another automatic backup is running"):
                 automatic.run_backup(self.output, self.state)
             create.assert_not_called()
         with automatic.automation_lock(self.state):
