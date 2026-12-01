@@ -8,6 +8,7 @@ import com.playball.kbopredictor.auth.dto.SignupRequest;
 import com.playball.kbopredictor.auth.exception.SignupBadRequestException;
 import com.playball.kbopredictor.auth.exception.SignupConflictException;
 import com.playball.kbopredictor.auth.service.DailyLoginBonusService;
+import com.playball.kbopredictor.auth.service.AuthRateLimiter;
 import com.playball.kbopredictor.auth.service.SignupService;
 import com.playball.kbopredictor.common.config.SecurityConfig;
 import com.playball.kbopredictor.point.controller.PointController;
@@ -24,6 +25,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -39,11 +41,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(controllers = {
@@ -51,7 +55,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         PointController.class,
         UserPredictionController.class
 })
-@Import(SecurityConfig.class)
+@Import({SecurityConfig.class, AuthRateLimiter.class})
 class AuthenticationWebTest {
 
     private static final Long AUTHENTICATED_USER_ID = 7L;
@@ -83,6 +87,68 @@ class AuthenticationWebTest {
     @org.junit.jupiter.api.BeforeEach
     void stableSessionAccess() {
         com.playball.kbopredictor.auth.SessionAccessTestSupport.stableRole(userDetailsService);
+    }
+
+    @Test
+    void repeatedLoginUsesSocketAddressAndNormalizedEmailForRateLimit() throws Exception {
+        when(userDetailsService.loadUserByUsername("limited@example.com"))
+                .thenThrow(new UsernameNotFoundException("unknown user"));
+        for (int attempt = 0; attempt < 11; attempt++) {
+            String email = attempt % 2 == 0 ? "Limited@example.com" : "limited@example.com";
+            String forgedIp = "203.0.113." + (attempt + 1);
+            var result = mockMvc.perform(post("/api/auth/login")
+                    .with(request -> {
+                        request.setRemoteAddr("198.51.100.10");
+                        return request;
+                    })
+                    .with(csrf())
+                    .header("Forwarded", "for=" + forgedIp)
+                    .header("X-Forwarded-For", forgedIp)
+                    .header("X-Real-IP", forgedIp)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                            {"email":"%s","password":"wrong123!"}
+                            """.formatted(email)));
+            if (attempt < 10) {
+                result.andExpect(status().isUnauthorized())
+                        .andExpect(status().reason("이메일 또는 비밀번호가 올바르지 않습니다."));
+            } else {
+                result.andExpect(status().isTooManyRequests())
+                        .andExpect(header().exists("Retry-After"))
+                        .andExpect(jsonPath("$.message").value("로그인 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."))
+                        .andExpect(jsonPath("$.retryAfterSeconds").isNumber());
+            }
+        }
+        verify(userDetailsService, times(10)).loadUserByUsername("limited@example.com");
+        verifyNoInteractions(dailyLoginBonusService);
+    }
+
+    @Test
+    void signupLimitIsAppliedBeforeSignupAndDoesNotReplaceCsrf() throws Exception {
+        when(signupService.signup(any(SignupRequest.class)))
+                .thenThrow(new SignupConflictException("email", "이미 사용 중인 이메일입니다."));
+        for (int attempt = 0; attempt < 10; attempt++) {
+            var request = post("/api/auth/signup")
+                    .with(servletRequest -> {
+                        servletRequest.setRemoteAddr("198.51.100.20");
+                        return servletRequest;
+                    })
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                            {"email":"new%d@example.com","password":"test1234!","nickname":"signup%d"}
+                            """.formatted(attempt, attempt));
+            if (attempt == 0) {
+                mockMvc.perform(request).andExpect(status().isForbidden());
+            } else if (attempt <= 8) {
+                mockMvc.perform(request.with(csrf())).andExpect(status().isConflict());
+            } else {
+                mockMvc.perform(request.with(csrf())).andExpect(status().isTooManyRequests())
+                        .andExpect(header().exists("Retry-After"))
+                        .andExpect(jsonPath("$.message").value("회원가입 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."));
+            }
+        }
+        verify(signupService, times(8)).signup(any(SignupRequest.class));
+        verifyNoInteractions(dailyLoginBonusService);
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.playball.kbopredictor.common.error;
 
+import com.playball.kbopredictor.auth.exception.AuthRateLimitException;
 import com.playball.kbopredictor.auth.exception.SignupBadRequestException;
 import com.playball.kbopredictor.auth.exception.SignupConflictException;
 import com.playball.kbopredictor.community.dto.CommunityRateLimitErrorResponse;
@@ -18,6 +19,14 @@ import java.util.Map;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
+
+    @ExceptionHandler(AuthRateLimitException.class)
+    public ResponseEntity<Map<String, Object>> authRateLimit(AuthRateLimitException exception) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(exception.getRetryAfterSeconds()))
+                .body(Map.of("message", exception.getMessage(),
+                        "retryAfterSeconds", exception.getRetryAfterSeconds()));
+    }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ApiErrorResponse> validation(

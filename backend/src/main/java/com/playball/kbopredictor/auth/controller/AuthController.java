@@ -4,6 +4,7 @@ import com.playball.kbopredictor.auth.dto.DailyLoginBonusResult;
 import com.playball.kbopredictor.auth.dto.LoginRequest;
 import com.playball.kbopredictor.auth.dto.LoginResponse;
 import com.playball.kbopredictor.auth.dto.SignupRequest;
+import com.playball.kbopredictor.auth.service.AuthRateLimiter;
 import com.playball.kbopredictor.auth.service.DailyLoginBonusService;
 import com.playball.kbopredictor.auth.service.SignupService;
 import com.playball.kbopredictor.auth.security.AuthenticatedUser;
@@ -47,6 +48,7 @@ public class AuthController {
     private final UserService userService;
     private final SignupService signupService;
     private final DailyLoginBonusService dailyLoginBonusService;
+    private final AuthRateLimiter rateLimiter;
 
     @GetMapping("/csrf")
     public ResponseEntity<Void> csrf(CsrfToken csrfToken) {
@@ -60,10 +62,12 @@ public class AuthController {
             HttpServletRequest servletRequest,
             HttpServletResponse servletResponse
     ) {
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+        rateLimiter.checkLogin(servletRequest.getRemoteAddr(), email);
         try {
             Authentication authentication = authenticationManager.authenticate(
                     UsernamePasswordAuthenticationToken.unauthenticated(
-                            request.email().trim().toLowerCase(Locale.ROOT),
+                            email,
                             request.password()
                     )
             );
@@ -98,6 +102,7 @@ public class AuthController {
             HttpServletRequest servletRequest,
             HttpServletResponse servletResponse
     ) {
+        rateLimiter.checkSignup(servletRequest.getRemoteAddr());
         UserResponse registered = signupService.signup(request);
         Authentication authentication = authenticationManager.authenticate(
                 UsernamePasswordAuthenticationToken.unauthenticated(

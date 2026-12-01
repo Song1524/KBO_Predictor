@@ -24,6 +24,7 @@ import tools.jackson.databind.ObjectMapper;
 import javax.sql.DataSource;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
@@ -38,6 +39,7 @@ abstract class FinancialMySqlHttpTestSupport {
     static final LocalDate DATE = LocalDate.of(2099, 6, 12);
     static final String EXTERNAL_ID = "20990612LGOB0";
     static final String PASSWORD = "password123!";
+    private static final AtomicInteger NEXT_CLIENT_IP = new AtomicInteger();
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate jdbc;
@@ -105,6 +107,10 @@ abstract class FinancialMySqlHttpTestSupport {
     MvcResult api(Actor actor, HttpMethod method, String path, Object payload, int expectedStatus) throws Exception {
         var request = MockMvcRequestBuilders.request(method, path);
         if (actor != null) {
+            request.with(servletRequest -> {
+                servletRequest.setRemoteAddr(actor.clientIp);
+                return servletRequest;
+            });
             if (actor.session != null) request.session(actor.session);
             if (actor.csrf != null) request.cookie(actor.csrf).header("X-XSRF-TOKEN", actor.csrf.getValue());
         }
@@ -174,7 +180,14 @@ abstract class FinancialMySqlHttpTestSupport {
                 cell("", ""), cell("", ""), cell("", ""), cell("잠실", ""), cell(note, "")));
     }
     private Map<String, String> cell(String value, String css) { return Map.of("Text", value, "Class", css); }
-    static class Actor { long id; String email; MockHttpSession session; Cookie csrf; }
+    static class Actor {
+        // Independent scenarios represent different clients in the shared Spring context.
+        final String clientIp = "2001:db8::" + Integer.toHexString(NEXT_CLIENT_IP.incrementAndGet());
+        long id;
+        String email;
+        MockHttpSession session;
+        Cookie csrf;
+    }
     @TestConfiguration static class FixedClockConfiguration {
         @Bean @Primary Clock financialScenarioClock() {
             return Clock.fixed(Instant.parse("2099-06-12T00:00:00Z"), ZoneId.of("Asia/Seoul"));

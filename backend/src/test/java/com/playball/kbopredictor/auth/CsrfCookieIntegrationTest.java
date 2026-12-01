@@ -4,6 +4,7 @@ import com.playball.kbopredictor.auth.controller.AuthController;
 import com.playball.kbopredictor.auth.dto.DailyLoginBonusResult;
 import com.playball.kbopredictor.auth.security.AuthenticatedUser;
 import com.playball.kbopredictor.auth.security.KboUserDetailsService;
+import com.playball.kbopredictor.auth.service.AuthRateLimiter;
 import com.playball.kbopredictor.auth.service.DailyLoginBonusService;
 import com.playball.kbopredictor.auth.service.SignupService;
 import com.playball.kbopredictor.common.config.SecurityConfig;
@@ -32,7 +33,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @WebMvcTest(AuthController.class)
-@Import(SecurityConfig.class)
+@Import({SecurityConfig.class, AuthRateLimiter.class})
 class CsrfCookieIntegrationTest {
 
     private static final Long USER_ID = 7L;

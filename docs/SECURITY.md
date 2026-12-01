@@ -70,9 +70,18 @@ CORS는 브라우저의 cross-origin 응답 접근 정책이며 CSRF 방어를 �
 
 ## 현재 남은 보안 과제
 
-- 로그인 brute-force 방지용 account/IP rate limit 또는 lockout 없음
+- 여러 IP에 걸친 로그인 시도나 가입 남용 탐지
+- 회원가입 이메일·닉네임 중복 응답(409)의 계정 존재 여부 노출 완화
 - email verification, password reset, MFA, OAuth/OIDC login 없음
 - Redis/Spring Session 기반 session 공유·재시작 보존 없음
 - 관리자 작업의 actor·변경 전후를 보존하는 DB audit log 없음
 - reverse proxy의 허용 Host, 요청 크기, 세부 security header 정책을 repository에서 일관되게 검증하는 test 없음
 - secret rotation, container MySQL backup/restore, 중앙 log 보존 정책은 repository 밖의 운영 과제로 남음
+
+## 로그인·회원가입 요청 제한
+
+- 로그인은 IP별 5분에 60회, 같은 IP와 정규화한 이메일 조합은 5분에 10회로 제한합니다.
+- 회원가입은 IP별 15분에 8회로 제한합니다. CSRF와 입력 검증을 통과한 요청은 중복이나 인증 실패도 포함해 집계합니다.
+- 제한에 걸리면 HTTP 429, `Retry-After` 및 사용자 메시지를 반환합니다. 이메일 전역 차단은 적용하지 않으며 로그인 실패 응답은 동일하게 유지합니다.
+- 각 집계 맵은 16,384개 키로 제한됩니다. 고정 구간은 첫 요청에서 시작하며 다음 요청에서 만료된 항목을 정리합니다. 프로세스 재시작 시 상태가 초기화됩니다.
+- 운영에서는 공개 Nginx가 `/api/`의 `Forwarded`를 제거하고 `X-Forwarded-For`를 연결 IP로 덮어씁니다. Spring은 이 프록시 뒤에서만 접근 가능해야 합니다. CDN·로드밸런서를 추가할 때는 신뢰 프록시 범위와 IP 추출 방식을 먼저 검증해야 합니다.
