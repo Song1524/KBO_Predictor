@@ -62,7 +62,10 @@ jobs:
           python3 -B ops/test-mysql-backup-safety.py
 
       - name: Verify backup automation with mock AWS CLI
-        run: python3 -B ops/test-mysql-backup-automation.py
+        run: |
+          systemd-analyze verify ops/systemd/playball-mysql-backup.{service,timer}
+          systemd-analyze calendar '*-*-* 00,06,12,18:00:00 UTC'
+          python3 -B ops/test-mysql-backup-automation.py
 
       - name: Assemble backend
         working-directory: backend

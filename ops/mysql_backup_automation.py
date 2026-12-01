@@ -8,8 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
+import stat
 import sys
 import tempfile
 import time
@@ -110,8 +110,44 @@ def save_state(directory, state):
         temporary.unlink(missing_ok=True)
 
 
+def prune_bundle(path):
+    expected = {CHECKSUM, path.name + ".sql.gz"}
+    if os.name == "posix":
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        absolute = path.absolute()
+        parent = os.open(absolute.anchor, flags)
+        try:
+            for part in absolute.parent.parts[1:]:
+                child = os.open(part, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            bundle = os.open(path.name, flags, dir_fd=parent)
+            try:
+                entries = os.listdir(bundle)
+                if any(name not in expected or not stat.S_ISREG(
+                    os.stat(name, dir_fd=bundle, follow_symlinks=False).st_mode
+                ) for name in entries):
+                    raise RuntimeError("Unexpected content in verified backup; cleanup stopped.")
+                for name in entries:
+                    os.unlink(name, dir_fd=bundle)
+                os.rmdir(path.name, dir_fd=parent)
+            finally:
+                os.close(bundle)
+        finally:
+            os.close(parent)
+    else:
+        entries = list(path.iterdir())
+        if any(p.name not in expected or p.is_symlink() or not p.is_file() for p in entries):
+            raise RuntimeError("Unexpected content in verified backup; cleanup stopped.")
+        for entry in entries:
+            entry.unlink()
+        path.rmdir()
+
+
 def run_backup(output, directory):
     with automation_lock(directory):
+        if any(p.is_symlink() for p in (output, *output.absolute().parents)):
+            raise RuntimeError("Refusing a symlink in the backup directory path.")
         state = read_state(directory)
         bundle = create_with_retry(output)
         print(f"Local backup created: {bundle.name}", flush=True)
@@ -129,7 +165,7 @@ def run_backup(output, directory):
             if path.is_symlink() or (path.exists() and not path.is_dir()):
                 raise RuntimeError("Refusing to prune an unexpected local backup path.")
             if path.exists():
-                shutil.rmtree(path)
+                prune_bundle(path)
                 print(f"Pruned verified local backup: {name}", flush=True)
             del state["verified"][name]
             pruned = True
@@ -138,14 +174,27 @@ def run_backup(output, directory):
 
 
 def status(directory):
+    activity = "idle"
+    if sys.platform.startswith("linux"):
+        try:
+            info = (directory / "automation.lock").stat()
+        except FileNotFoundError:
+            pass
+        else:
+            # Observe without taking a lock that could make an arriving timer skip its run.
+            key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+            with open("/proc/locks", encoding="ascii") as locks:
+                if any(line.split()[1:4] == ["FLOCK", "ADVISORY", "WRITE"] and
+                       line.split()[5] == key for line in locks):
+                    activity = "running"
     last = read_state(directory)["last_success"]
     if last is None:
-        print("STALE: no verified off-host backup recorded.")
+        print(f"STALE: no verified off-host backup recorded. Automation: {activity}.")
         return 1
     age = int(time.time()) - last
     stamp = datetime.fromtimestamp(last, timezone.utc).isoformat()
     fresh = 0 <= age < MAX_AGE
-    print(f"{'OK' if fresh else 'STALE'}: last verified backup {stamp}, age {age}s.")
+    print(f"{'OK' if fresh else 'STALE'}: last verified backup {stamp}, age {age}s. Automation: {activity}.")
     return 0 if fresh else 1
 
 

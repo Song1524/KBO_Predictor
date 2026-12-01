@@ -2,6 +2,8 @@
 
 from contextlib import nullcontext
 import os
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import subprocess
 import sys
@@ -121,6 +123,26 @@ class AutomationTest(unittest.TestCase):
             for age, code in [(automatic.MAX_AGE - 1, 0), (automatic.MAX_AGE, 1)]:
                 automatic.save_state(self.state, {"last_success": self.now - age, "verified": {}})
                 self.assertEqual(automatic.status(self.state), code)
+
+    @unittest.skipUnless(os.name == "posix", "requires Linux flock")
+    def test_stale_while_running_and_symlink_refusal(self):
+        with automatic.automation_lock(self.state), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(automatic.status(self.state), 1)
+            self.assertIn("running", output.getvalue())
+        link = self.output.parent / "linked-backups"
+        link.symlink_to(self.output, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            automatic.run_backup(link, self.state)
+        self.assertTrue(self.bundle.is_dir())
+
+    def test_unexpected_content_preserved(self):
+        old = backup.create_backup(self.output, DUMP)
+        extra = old / "manual"
+        extra.write_text("keep")
+        automatic.save_state(self.state, {"last_success": 1, "verified": {old.name: 1}})
+        with self.assertRaisesRegex(RuntimeError, "Unexpected content"):
+            self.run_mock()
+        self.assertTrue(extra.exists())
 
     @unittest.skipUnless(os.name == "posix", "requires Linux flock")
     def test_duplicate_run_refused_before_backup(self):

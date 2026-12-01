@@ -101,3 +101,11 @@ python3 -B ops/test-mysql-backup.py --mysql-bin /path/to/mysql-8.4/bin --jar /pa
 Ubuntu 러너에서는 `python3 -B ops/test-mysql-backup-safety.py`로 실제 `flock`의 경합과 해제를 검증한다. 로컬 Docker 데몬을 사용하는 일회성 러너에서 `KBO_TEST_BACKUP_COMPOSE=1 python3 -B ops/test-mysql-backup-safety.py`를 실행하면 임시 Compose 프로젝트와 합성 데이터로 실제 덤프 경로도 확인한다. 이 테스트는 생성한 임시 프로젝트와 볼륨을 종료 및 정리한다. Windows에서는 파일 동기화 실패와 네이티브 MySQL 복원을 검증할 수 있다. Linux 잠금과 디렉터리 동기화는 Ubuntu에서 검증한다.
 
 [MySQL 8.4 mysqldump](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html)
+
+### 자동화 장애 판독
+
+Linux 상태 출력의 `running`은 자동화 잠금 소유자가 있다는 뜻이다. 6시간을 넘으면 실행 중에도 종료 코드 1을 유지한다. `STALE`과 `idle`이 함께 나오면 timer와 직전 서비스 종료 코드를 확인한다. 이 명령과 journal은 조회 수단이다. 운영자에게 장애를 전달하려면 별도 모니터링이 이 종료 코드를 주기적으로 수집해야 한다.
+
+서비스는 ubuntu 사용자로 저장소 루트에서 실행된다. 운영 적용 전 같은 사용자의 Docker 소켓 접근과 AWS CLI 실행 경로, 리전, 인스턴스 메타데이터 접근을 확인한다. AWS CLI의 기본 인증 체인에서는 환경 변수와 사용자 프로필의 자격 증명이 EC2 역할보다 우선할 수 있다. 운영자가 설치 시 서비스와 같은 환경에서 `aws sts get-caller-identity --query Arn --output text`로 PlayballEC2SSMRole 사용 여부를 확인한다.
+
+강제 종료 후 파일 잠금은 소유 프로세스들이 종료되면 해제된다. S3에 압축본만 남거나 로컬에 임시 파일이 남을 수 있다. 다음 실행은 새 세트를 만들고 실패한 백업을 보존한다. 장기 실패 시 여유 공간과 journal 보존량을 함께 점검한다. systemd의 Persistent 설정은 놓친 예약을 보충하지만 중단된 실행의 즉시 재시도를 보장하지 않는다.
