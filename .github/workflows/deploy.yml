@@ -42,6 +42,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Java 21
         uses: actions/setup-java@v5
@@ -64,6 +66,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v6
@@ -135,16 +139,75 @@ jobs:
         id: send-command
         env:
           EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+
+          if ! [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid deployment SHA." >&2
+            exit 1
+          fi
+          echo "CI-verified deployment SHA: $DEPLOY_SHA"
 
           DEPLOY_SCRIPT="$(cat <<'SCRIPT'
           set -e
 
-          sudo -u ubuntu -H bash <<'DEPLOY_AS_UBUNTU'
+          sudo -u ubuntu -H bash -s -- "$1" <<'DEPLOY_AS_UBUNTU'
           set -euo pipefail
 
           cd /home/ubuntu/KBO_Predictor
+
+          deploy_sha="${1:-}"
+          if ! [[ "$deploy_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid deployment SHA on EC2." >&2
+            exit 1
+          fi
+          echo "Requested deployment SHA: $deploy_sha"
+
+          # Hold the lock through checkout, build, and rollout, including health checks.
+          exec 9>"$(git rev-parse --git-path playball-deploy.lock)"
+          if ! flock -n 9; then
+            echo "Another deployment is running on this host." >&2
+            exit 1
+          fi
+
+          git fetch origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$deploy_sha" refs/remotes/origin/main; then
+            echo "Deployment SHA is missing or not in origin/main history: $deploy_sha" >&2
+            exit 1
+          fi
+
+          deployment_ref=refs/playball/deploy-started
+          healthy_ref=refs/playball/deploy-healthy
+          previous_attempt_sha="$(git rev-parse --verify --quiet "$deployment_ref" || true)"
+          if [[ -n "$previous_attempt_sha" ]]; then
+            previous_sha="$previous_attempt_sha"
+            echo "Last rollout attempt SHA: $previous_sha"
+          else
+            previous_sha="$(git rev-parse --verify HEAD)"
+            echo "Initial rollout baseline (existing checkout): $previous_sha"
+          fi
+          if ! git merge-base --is-ancestor "$previous_sha" "$deploy_sha"; then
+            echo "Deployment SHA would roll back or diverge from $previous_sha." >&2
+            exit 1
+          fi
+
+          protected_paths="$(git ls-tree --name-only "$deploy_sha" -- .env certbot/letsencrypt)"
+          if [[ -n "$protected_paths" ]]; then
+            echo "Deployment SHA tracks a protected local configuration path." >&2
+            exit 1
+          fi
+
+          if ! git checkout --detach --force "$deploy_sha"; then
+            echo "Could not check out deployment SHA: $deploy_sha" >&2
+            exit 1
+          fi
+          actual_sha="$(git rev-parse --verify HEAD)"
+          echo "Actual checkout SHA: $actual_sha"
+          if [[ "$actual_sha" != "$deploy_sha" ]]; then
+            echo "Checkout SHA mismatch: expected $deploy_sha, got $actual_sha." >&2
+            exit 1
+          fi
 
           MIN_ROOT_FREE_KB=$((2 * 1024 * 1024))
           BACKEND_ROLLBACK_IMAGE="kbo-predictor-backend:rollback"
@@ -211,15 +274,23 @@ jobs:
           fi
 
           echo "=== Preserve current application images for one-step rollback ==="
-          preserve_rollback_image backend "$BACKEND_ROLLBACK_IMAGE"
-          preserve_rollback_image frontend "$FRONTEND_ROLLBACK_IMAGE"
-
-          echo "=== Pull latest source ==="
-          git fetch origin main
-          git reset --hard origin/main
+          healthy_sha="$(git rev-parse --verify --quiet "$healthy_ref" || true)"
+          if [[ -z "$previous_attempt_sha" ||
+                ( "$previous_attempt_sha" == "$healthy_sha" && "$previous_attempt_sha" != "$deploy_sha" ) ]]; then
+            preserve_rollback_image backend "$BACKEND_ROLLBACK_IMAGE"
+            preserve_rollback_image frontend "$FRONTEND_ROLLBACK_IMAGE"
+          else
+            echo "Keeping existing rollback images for a retry or an unverified previous rollout."
+          fi
 
           echo "=== Build Docker images ==="
           docker compose build backend frontend
+
+          # Record before the first container change, even if a later health check fails.
+          git update-ref "$deployment_ref" "$deploy_sha"
+          if [[ "$healthy_sha" == "$deploy_sha" ]]; then
+            git update-ref -d "$healthy_ref" "$deploy_sha"
+          fi
 
           echo "=== Start database and backend ==="
           docker compose up -d db backend
@@ -272,6 +343,7 @@ jobs:
             sleep 5
           done
 
+          git update-ref "$healthy_ref" "$deploy_sha"
           print_container_health
 
           print_root_disk_usage "Root disk usage before Docker cleanup"
@@ -304,6 +376,8 @@ jobs:
           DEPLOY_AS_UBUNTU
           SCRIPT
           )"
+          # Transfer only the validated hex SHA as the remote script's positional argument.
+          printf -v DEPLOY_SCRIPT "set -- '%s'\n%s" "$DEPLOY_SHA" "$DEPLOY_SCRIPT"
 
           PARAMETERS="$(jq -n \
             --arg command "$DEPLOY_SCRIPT" \
