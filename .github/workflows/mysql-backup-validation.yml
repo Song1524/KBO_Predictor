@@ -3,7 +3,19 @@ name: MySQL Backup Validation
 on:
   push:
     branches:
+      - main
       - codex/mysql-backup-linux-validation
+    paths:
+      - 'ops/mysql_backup.py'
+      - 'ops/test-mysql-backup*.py'
+      - 'ops/deploy-ec2.sh'
+      - 'compose.yaml'
+      - 'backend/src/main/resources/db/migration/**'
+      - 'backend/db/FLYWAY.md'
+      - 'docs/MYSQL_BACKUP_RESTORE.md'
+      - '.github/workflows/mysql-backup-validation.yml'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
