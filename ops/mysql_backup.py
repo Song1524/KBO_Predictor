@@ -309,6 +309,19 @@ def restore_isolated(directory, bin_dir):
         yield server
 
 
+def prepare_audit(server):
+    """Provision a reader only on the newly launched restore server."""
+    server.verify_identity()
+    password = secrets.token_hex(24)
+    server.sql("CREATE USER 'kbo_audit'@'localhost' IDENTIFIED BY '" + password + "'")
+    # Database grants treat underscore as a wildcard with partial_revokes OFF.
+    server.sql(r"GRANT SELECT ON `kbo\_restore`.* TO 'kbo_audit'@'localhost'")
+    for name, value in (("audit-port", str(server.port)), ("audit-password", password)):
+        with os.fdopen(os.open(server.directory / name,
+                               os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+            handle.write(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -319,6 +332,7 @@ def main():
     restore = commands.add_parser("restore")
     restore.add_argument("directory", type=Path)
     restore.add_argument("--mysql-bin", type=Path, required=True)
+    restore.add_argument("--prepare-audit", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "backup":
@@ -328,6 +342,9 @@ def main():
                 print("Backup checksum, gzip stream and completion footer verified.")
         else:
             with restore_isolated(args.directory, args.mysql_bin) as server:
+                if args.prepare_audit:
+                    prepare_audit(server)
+                    print(f"Restore audit directory: {server.directory}")
                 credential = server.directory / "app-password"
                 with os.fdopen(os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
                     handle.write(server.app_password)
