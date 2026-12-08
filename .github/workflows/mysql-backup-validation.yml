@@ -9,6 +9,11 @@ on:
       - 'ops/mysql_backup.py'
       - 'ops/mysql_backup_automation.py'
       - 'ops/test-mysql-backup*.py'
+      - 'ops/test-restore-audit.py'
+      - 'backend/src/restoreCheck/**'
+      - 'backend/src/main/java/com/playball/kbopredictor/reconciliation/**'
+      - 'backend/src/main/java/com/playball/kbopredictor/prediction/service/OddsCalculator.java'
+      - 'backend/build.gradle'
       - 'ops/systemd/playball-mysql-backup.*'
       - 'ops/deploy-ec2.sh'
       - 'compose.yaml'
@@ -67,12 +72,19 @@ jobs:
           systemd-analyze calendar '*-*-* 00,06,12,18:00:00 UTC'
           python3 -B ops/test-mysql-backup-automation.py
 
-      - name: Assemble backend
+      - name: Build application and restore audit JARs
         working-directory: backend
-        run: bash ./gradlew assemble --no-daemon
+        run: bash ./gradlew bootJar restoreCheckJar --no-daemon
 
       - name: Drill isolated MySQL recovery and financial reconciliation
         run: |
           python3 -B -u ops/test-mysql-backup.py \
             --mysql-bin "$KBO_TEST_MYSQL_BIN" \
             --jar backend/build/libs/kbo-predictor-0.0.1-SNAPSHOT.jar
+
+      - name: Validate read-only restore audit on synthetic data
+        run: |
+          python3 -B -u ops/test-restore-audit.py \
+            --mysql-bin "$KBO_TEST_MYSQL_BIN" \
+            --jar backend/build/libs/kbo-predictor-0.0.1-SNAPSHOT.jar \
+            --audit-jar backend/build/libs/kbo-predictor-0.0.1-SNAPSHOT-restore-check.jar

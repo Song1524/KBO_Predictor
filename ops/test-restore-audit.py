@@ -1,10 +1,13 @@
 """Integration check against fresh, synthetic MySQL servers only (no database URL accepted)."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
+import sys
 import tempfile
 
 from mysql_backup import (DUMP_OPTIONS, RESTORE_SCHEMA, create_backup, free_port,
@@ -50,6 +53,28 @@ def check_runtime(jar, server, work):
     assert sockets, "No JDBC traffic observed"
 
 
+def check_private_restore(args, backup):
+    command = [sys.executable, "-B", "-u", str(Path(__file__).with_name("mysql_backup.py")),
+               "restore", str(backup), "--mysql-bin", str(args.mysql_bin), "--prepare-audit"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            prefix = "Restore audit directory: "
+            line = process.stdout.readline().strip()
+            assert line.startswith(prefix), "Missing restore directory"
+            root = Path(line[len(prefix):])
+            assert process.stdout.readline().startswith("Restored only to 127.0.0.1:")
+            assert process.stdout.readline().startswith("Temporary app password file:")
+            assert stat.S_IMODE(root.stat().st_mode) == 0o700
+            for name in ("audit-port", "audit-password", "app-password"):
+                info = (root / name).lstat()
+                assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                assert info.st_uid == os.getuid()
+        finally:
+            process.communicate(input="\n", timeout=60)
+    assert process.returncode == 0 and not root.exists()
+    print("PASS private restore directory, owner-only credentials and cleanup")
+
+
 def test(args, work):
     with isolated_mysql(args.mysql_bin) as source:
         schema = fixture["SOURCE_SCHEMA"]
@@ -60,6 +85,8 @@ def test(args, work):
         source.sql("DELETE FROM users WHERE email='test@test.com'", schema)
         backup = create_backup(work, source.client("mysqldump", user="kbo_drill") +
                                [*DUMP_OPTIONS, schema], source.credentials("kbo_drill"))
+    if sys.platform.startswith("linux"):
+        check_private_restore(args, backup)
     with restore_isolated(backup, args.mysql_bin) as server:
         prepare_audit(server)
         root = server.directory
